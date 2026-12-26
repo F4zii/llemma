@@ -11,38 +11,50 @@ from cs336_basics.word import Word
 END_OF_TEXT_TOKEN = '<|endoftext|>'
 INITIAL_VOCAB_LEN = 256
 
-def get_pair_to_merge(word_frequency_table: dict[Word, int]):
-    pair_freq_table = defaultdict(int)
-    pair_to_word_table = defaultdict(list)
+def get_word_pairs(word: Word):
+    # Do not merge across special tokens
+    if word.is_special:
+        return []
+    return list(zip(word[:-1], word[1:]))
 
-    # Local variable bindings for bytecode optimization (LOAD_FAST)
-    p_freq = pair_freq_table
-    p_words = pair_to_word_table
+def build_pair_tables(word_frequency_table: dict[Word, int]):
+    """Count every pair once, up front. Merges then update these tables in place."""
+    pair_freq_table = defaultdict(int)
+    pair_to_word_table = defaultdict(set)
 
     for word, frequency in word_frequency_table.items():
-        # Do not merge across special tokens
-        if word.is_special or len(word) < 2:
-            continue
-
-        # Extract adjacent pairs in the tuple
-        for pair in zip(word[:-1], word[1:]):
+        for pair in get_word_pairs(word):
             # Weight by dataset frequency
-            p_freq[pair] += frequency
+            pair_freq_table[pair] += frequency
+            pair_to_word_table[pair].add(word)
 
-            # Single dictionary lookup optimization
-            p_words[pair].append(word)
+    return pair_freq_table, pair_to_word_table
 
-    if not pair_freq_table:
-        return None
-
-    pair_to_merge = max(
+def get_pair_to_merge(pair_freq_table: dict[tuple[bytes, bytes], int]):
+    # Most frequent pair, ties broken by the lexicographically greater pair
+    return max(
         pair_freq_table,
         key=lambda pair: (pair_freq_table[pair], pair)
     )
-    if pair_to_merge in [(b' ', b'.'), (b'a', b't')]:
-        print(f'{pair_to_merge=} freq={pair_freq_table[pair_to_merge]}')
 
-    return pair_to_merge, pair_to_word_table
+def replace_word(old_word: Word, new_word: Word, frequency: int, pair_freq_table, pair_to_word_table):
+    """Take out the old word's contribution to the pair tables, put in the new word's."""
+    old_pairs = get_word_pairs(old_word)
+
+    # A pair can repeat within a word: its count changes each time, its set only once
+    for pair in old_pairs:
+        pair_freq_table[pair] -= frequency
+        pair_to_word_table[pair].discard(old_word)
+
+    for pair in get_word_pairs(new_word):
+        pair_freq_table[pair] += frequency
+        pair_to_word_table[pair].add(new_word)
+
+    # Drop pairs that no longer occur anywhere
+    for pair in set(old_pairs):
+        if pair_freq_table[pair] == 0:
+            del pair_freq_table[pair]
+            del pair_to_word_table[pair]
 
 def apply_merge(
     word_freq_table: dict[Word, int], pair: tuple[bytes, bytes]) -> dict[Word, int]:
@@ -63,17 +75,21 @@ def bpe_shit(data: list[Word], special_tokens: list[bytes], vocab_size: int):
 
     # O(N) frequency table construction
     word_frequency_table = Counter(data)
-    while (len(vocab) < vocab_size):
-        pair_to_merge, pair_to_word_table = get_pair_to_merge(word_frequency_table)
+    pair_freq_table, pair_to_word_table = build_pair_tables(word_frequency_table)
+    # Stop early if every word is already a single token
+    while len(vocab) < vocab_size and pair_freq_table:
+        pair_to_merge = get_pair_to_merge(pair_freq_table)
         # Update new pair in vocab and merge it across data.
         vocab[len(vocab)] = b''.join(pair_to_merge)
 
+        # Copy, since replace_word modifies the original set
         matching_words = set(pair_to_word_table[pair_to_merge])
         # Go over words that need merging
         for word in matching_words:
             merged_word = word.merge(pair_to_merge)
-            word_frequency_table[merged_word] = word_frequency_table[word]
-            del word_frequency_table[word]
+            frequency = word_frequency_table.pop(word)
+            word_frequency_table[merged_word] = frequency
+            replace_word(word, merged_word, frequency, pair_freq_table, pair_to_word_table)
         merges.append(pair_to_merge)
 
     # print(vocab, merges)
